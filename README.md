@@ -2,6 +2,15 @@
 
 将任意蓝牙遥控器改造成 Linux (Wayland / GNOME) 下的 **Vibe Coding 语音输入与快捷键控制器**。
 
+## 界面预览
+![遥语 VibeRemote 主界面](assets/screenshot-main.png)
+
+## 实测性能数据
+测试环境：HP ProBook 440 G8 (Debian Sid / GNOME 50.2 Wayland / CPU 4 线程推理)
+- **本地语音识别耗时**：`0.09s ~ 0.21s`（SenseVoice-Small，短句秒出字）
+- **上屏方式**：`wl-copy` + `ydotool` 模拟 `Ctrl+V`，无需安装第三方桌面语音输入法
+- **按键接管**：`evdev` 独占遥控器设备，不影响笔记本自带键盘，支持多按键自定义探测绑定
+
 ## 核心特性
 - **本地离线语音识别**：内置阿里 **SenseVoice-Small**（ONNX 全精度），中英混杂秒级识别，自动加标点 + 编程英文热词纠错，无需桌面语音输入法。
 - **通用遥控器适配**：支持在界面中自由选择输入设备，并通过「一键探测」绑定任意蓝牙遥控器按键。
