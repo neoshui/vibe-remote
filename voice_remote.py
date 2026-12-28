@@ -166,6 +166,7 @@ MIN_SEGMENT_SEC = 0.35
 SILENCE_REL_THRESHOLD = 0.18   # 相对语音峰值 RMS 的能量阈值
 SILENCE_FLOOR = 0.004          # 绝对下限，防止全静音录音被当成全是语音
 SILENCE_HANGOVER_SEC = 0.6     # 挂起：短于此时长的间隙不切段
+TAIL_PAD_SEC = 0.4             # 尾部缓冲：最后一段语音后保留的尾音时长，避免截断轻声尾字
 
 
 def split_by_silence(samples, sr, frame_ms=20):
@@ -198,19 +199,34 @@ def split_by_silence(samples, sr, frame_ms=20):
                 start, silence_run = None, 0
     if start is not None:
         segments.append((start * frame, n_frames * frame))
+    # 尾音延伸：仅对最后一段往后扫描，把低于主语音阈值但仍有能量的轻声尾字
+    # 并入最后一段，避免松开按键前丢字。段间间隙不动，避免跨段合并。
+    if segments:
+        last_s, last_e = segments[-1]
+        end_frame = last_e // frame
+        while end_frame < n_frames and rms[end_frame] > SILENCE_FLOOR:
+            end_frame += 1
+        segments[-1] = (last_s, end_frame * frame)
     # 超长段硬切（无静音的连续长句），并丢弃过短段
+    # 注意：最后一段经过尾音延伸后可能仍短于 MIN_SEGMENT_SEC（轻声尾字场景），
+    # 这类段是主语音的延伸而非噪声，保留不丢弃
     out = []
-    for s, e in segments:
+    for idx, (s, e) in enumerate(segments):
         while (e - s) / sr > MAX_SEGMENT_SEC:
             out.append((s, s + int(MAX_SEGMENT_SEC * sr)))
             s += int(MAX_SEGMENT_SEC * sr)
         out.append((s, e))
-    return [(s, e) for s, e in out if (e - s) / sr >= MIN_SEGMENT_SEC]
+    result = []
+    for i, (s, e) in enumerate(out):
+        is_last = (i == len(out) - 1)
+        if (e - s) / sr >= MIN_SEGMENT_SEC or is_last:
+            result.append((s, e))
+    return result
 
 
 def _recognize_segment(samples, sr, sensevoice=None, whisper=None):
-    """单段双引擎路由：SenseVoice 先行，中文占绝对多数时直接采用，
-    否则用 Whisper 自动检测复核，复核结果偏英文时采用 Whisper。"""
+    """单段识别：收集双引擎候选，交给语言模型按困惑度选优（语音输入法式纠错）。
+    单引擎或 LM 不可用时回退到旧的启发式路由。"""
     if sensevoice is None:
         return decode_with(whisper, samples, sr), "whisper"
     if whisper is None or ASR_ENGINE == "sensevoice":
@@ -218,17 +234,15 @@ def _recognize_segment(samples, sr, sensevoice=None, whisper=None):
     sv_text = decode_with(sensevoice, samples, sr)
     if not sv_text:
         return decode_with(whisper, samples, sr), "whisper"
+    # 纯中文结果直接采用（Whisper 对中文无优势）
     cjk, ascii_letters = _script_stats(sv_text)
     if cjk > 0 and cjk / (cjk + ascii_letters) >= 0.85:
-        return sv_text, "sensevoice"
+        return lm_correct(sv_text), "sensevoice"
     wh_text = decode_with(whisper, samples, sr)
     if not wh_text:
-        return sv_text, "sensevoice"
-    wh_cjk, wh_ascii = _script_stats(wh_text)
-    # Whisper 结果以英文为主且 SenseVoice 结果不是纯中文 → Whisper 更可靠（英文/专名更准）
-    if wh_ascii > 0 and wh_cjk / (wh_cjk + wh_ascii) < 0.6:
-        return wh_text, "whisper"
-    return sv_text, "sensevoice"
+        return lm_correct(sv_text), "sensevoice"
+    # 双候选 → LM 困惑度选优 + 混淆纠错
+    return lm_rerank([(sv_text, "sensevoice"), (wh_text, "whisper")])
 
 
 def recognize(samples, sr, sensevoice=None, whisper=None):
@@ -245,7 +259,11 @@ def recognize(samples, sr, sensevoice=None, whisper=None):
         if text:
             parts.append(text)
             engines.append(engine)
-    return " ".join(parts), (engines[-1] if engines else "sensevoice")
+    joined = " ".join(parts)
+    # 整段再过一次语言模型纠错（去口水词/混淆表），困惑度选优已在段级完成
+    if joined:
+        joined = lm_correct(joined)
+    return joined, (engines[-1] if engines else "sensevoice")
 
 
 _REC_PROC = None
@@ -301,6 +319,179 @@ def apply_hotwords(text):
     for pattern, repl in HOTWORD_REPLACEMENTS:
         text = re.sub(pattern, repl, text, flags=re.IGNORECASE)
     return text
+
+
+# ---------------- 语言模型纠错（类语音输入法的文本纠错） ----------------
+# 原理：用日常口语语料统计字符 n-gram，对识别结果算困惑度（越低越像"人话"），
+# 在双引擎候选中选更通顺的一个；再做音近/形近混淆纠错与热词注入。
+
+import math
+from collections import defaultdict
+
+LM_CORPUS = """今天天气怎么样 明天有什么安排 帮我查一下明天的日程
+帮我打开浏览器 打开微信 回复收到 好的谢谢 稍等一下我看看
+把这句话发给他 帮我翻译一下这段文字 这个多少钱 太贵了能不能便宜点
+我想吃火锅 晚上去看电影吗 周末一起爬山 最近工作忙不忙
+帮我定个闹钟 提醒我下午开会 现在几点了 帮我写一封邮件
+打开音乐 音量调大一点 静音 播放周杰伦的歌
+这个功能怎么用 设置在哪里 帮我截个图 把文件发给我
+你好请问在吗 收到马上处理 我这就来 你先忙你的
+帮我查一下天气 明天会下雨吗 记得带伞 路上小心
+这个问题怎么解决 报错了吗 把日志发给我看看 重启一下试试
+帮我搜索一下相关的资料 参考文献在哪里 引用格式不对
+帮我检查一遍代码 有没有语法错误 测试通过了吗 部署上线
+数据库连接失败 接口超时了 前端页面加载不出来 缓存清一下
+这个需求做完了吗 进度怎么样 周五之前能完成吗 我来跟进
+会议纪要整理一下 行动项分配给谁 下次会议时间 发到大群
+工资什么时候发 报销单提交了吗 假期还剩几天 加班有调休吗
+帮我写个脚本 批量重命名文件 统计一下日志行数 定时任务没跑
+服务器磁盘满了 内存占用太高 CPU跑满了 看下进程列表
+帮我优化一下这段代码 性能瓶颈在哪里 加个索引 分页查询
+把这个函数重构一下 提取公共方法 加上注释 单元测试补一下
+帮我看看这个报错 空指针异常 类型不匹配 依赖版本冲突
+帮我配置一下环境 安装依赖 虚拟环境激活不了 端口被占用
+帮我部署到测试环境 看一下nginx配置 证书快过期了 回滚一下
+今天星期几 下个月几号 距离放假还有几天 帮我看一下日历
+帮我订个会议室 下午三点有空吗 改成线上会议 发会议邀请
+导航去最近的加油站 还有多远 走哪条路不堵 附近有停车场吗
+帮我点一杯咖啡 少糖去冰 外卖到了吗 取一下快递
+帮我算一下这个数 百分比是多少 平均分多少 四舍五入
+这个字怎么读 帮我查一下成语意思 这句话翻译成英文 用英文怎么说
+帮我润色一下这段文字 语气再正式一点 精简一下 分段排版
+"""
+
+# 编程/科技场景补充语料（用户高频场景）
+LM_CORPUS += """vibe coding 用 AI 写代码 打开 Claude Code 帮我写一个接口
+FastAPI 路由怎么写 TypeScript 类型报错 React 组件渲染
+Docker 容器起不来 GitHub 上的 issue Git 提交历史
+Python 虚拟环境 JSON 解析 SQL 查询优化 Linux 权限问题
+Wayland 桌面环境 GTK 界面开发 托盘图标 状态栏
+语音识别 双引擎模型 SenseVoice Whisper 准确率 热词
+"""
+
+def _tokenize(text):
+    """中文按字、英文/数字按词切分，作为 LM 的基本单元。"""
+    tokens = []
+    buf = ""
+    for ch in text:
+        if ch.isascii() and (ch.isalnum() or ch in "._-"):
+            buf += ch
+        else:
+            if buf:
+                tokens.append(buf.lower())
+                buf = ""
+            if not ch.isspace():
+                tokens.append(ch)
+    if buf:
+        tokens.append(buf.lower())
+    return tokens
+
+
+class CharLM:
+    """词级 bigram 语言模型（中文按字、英文按词），加法平滑。"""
+
+    def __init__(self, text):
+        self.uni = defaultdict(int)
+        self.bi = defaultdict(int)
+        tokens = _tokenize(text)
+        self.vocab = len(set(tokens))
+        for i, tk in enumerate(tokens):
+            self.uni[tk] += 1
+            if i >= 1:
+                self.bi[tokens[i-1] + "\uE000" + tk] += 1
+        self.total = len(tokens)
+
+    def _logprob(self, tk, prev):
+        v = max(self.vocab, 1)
+        p_uni = (self.uni[tk] + 0.5) / (self.total + 0.5 * v)
+        if prev:
+            ctx = prev + "\uE000" + tk
+            p_bi = (self.bi[ctx] + 1.0) / (self.bi[prev] + 1.0 * v)
+        else:
+            p_bi = p_uni
+        return math.log(max(p_bi, 1e-12))
+
+    def perplexity(self, text):
+        """平均每词困惑度，越低越通顺。空文本返回 inf。"""
+        tokens = _tokenize(text)
+        if not tokens:
+            return float("inf")
+        logp = 0.0
+        prev = ""
+        for tk in tokens:
+            logp += self._logprob(tk, prev)
+            prev = tk
+        return math.exp(-logp / len(tokens))
+
+
+_LM = None
+
+
+def get_lm():
+    global _LM
+    if _LM is None:
+        _LM = CharLM(LM_CORPUS)
+    return _LM
+
+
+# 音近/形近混淆纠错表：识别常见 ASR 同音错字 → 正确写法
+# 左侧为易错模式，右侧为正确写法（正则）
+ASR_CONFUSION_FIXES = [
+    (r"哎，?我", "我"),                       # 句首发语词
+    (r"嗯，?我", "我"),
+    (r"那个那个", "那个"),
+    (r"这个这个", "这个"),
+    (r"就是就是", "就是"),
+    (r"然候", "然后"),
+    (r"因该", "应该"),
+    (r"在见", "再见"),
+    (r"作天", "昨天"),
+    (r"今晚上", "今天晚上"),
+    (r"作饭", "做饭"),
+    (r"以经", "已经"),
+    (r"再会", "再见"),
+    (r"报歉", "抱歉"),
+]
+
+# 语气词/口水词清理：句首与重复的语气词、重复标点
+_FILLER_PATTERNS = [
+    (r"^(哎|嗯|呃|额|那个|这个|就是|然后)[，,]\s*", ""),
+    (r"^(哎|嗯|呃|额)[，,]?", ""),
+    (r"([，、])\s*([，、])", r"\1"),
+    (r"([了吧呢啊哦哈])\1+", r"\1"),
+]
+
+
+def lm_correct(text):
+    """对识别文本做轻量纠错：去口水词/发语词 + 高置信混淆表。"""
+    if not text:
+        return text
+    corrected = text.strip()
+    for pattern, repl in _FILLER_PATTERNS:
+        corrected = re.sub(pattern, repl, corrected)
+    for pattern, repl in ASR_CONFUSION_FIXES:
+        corrected = re.sub(pattern, repl, corrected)
+    corrected = corrected.strip(" ，、")
+    return corrected
+
+
+def lm_rerank(candidates):
+    """从 [(text, engine), ...] 候选中按语言模型困惑度选最通顺的。
+    候选不足 2 个时直接返回第一个。"""
+    candidates = [(t, e) for t, e in candidates if t and t.strip()]
+    if not candidates:
+        return "", "none"
+    if len(candidates) == 1:
+        return candidates[0][0], candidates[0][1]
+    lm = get_lm()
+    best_text, best_engine, best_ppl = None, None, float("inf")
+    for text, engine in candidates:
+        # 先做混淆纠错再算困惑度，避免口水词干扰
+        cand = lm_correct(text)
+        ppl = lm.perplexity(cand)
+        if ppl < best_ppl:
+            best_text, best_engine, best_ppl = cand, engine, ppl
+    return best_text or "", best_engine or "none"
 
 
 def paste_text(text):
