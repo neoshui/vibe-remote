@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-小米蓝牙语音遥控器 + 本地 SenseVoice-Small 语音转文字自动上屏脚本 (Wayland)
+小米蓝牙语音遥控器 + 本地双引擎（SenseVoice-Small 中文 + Whisper Small 英文）语音转文字自动上屏脚本 (Wayland)
 默认按住语音键 (code=217) 开始录音，松开后自动识别并 Ctrl+V 粘贴到当前光标处。
 """
 
+import atexit
 import glob
 import json
 import os
@@ -12,6 +13,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import wave
 
@@ -19,11 +21,11 @@ import evdev
 import numpy as np
 import sherpa_onnx
 
-MODEL_DIR = os.path.expanduser(
-    "~/下载/hermesProject/remote-vibe-coding/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-)
-WAV_PATH = "/tmp/remote_voice_ptt.wav"
-CONFIG_PATH = os.path.expanduser("~/下载/hermesProject/remote-vibe-coding/config.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODEL_DIR = os.path.join(BASE_DIR, "models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17")
+WHISPER_DIR = os.path.join(BASE_DIR, "models/sherpa-onnx-whisper-small")
+WAV_PATH = os.path.join(tempfile.gettempdir(), "remote_voice_ptt.wav")
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 DEFAULT_CONFIG = {
     "device_name": "小米蓝牙语音遥控器",
     "mode": "toggle",
@@ -39,6 +41,7 @@ DEFAULT_CONFIG = {
     "home_clear": True,
     "menu_switcher": True,
     "vol_tab": True,
+    "asr_engine": "auto",  # auto（双引擎路由）| sensevoice | whisper
 }
 
 
@@ -54,12 +57,15 @@ def load_config():
         cfg["mode"] = os.environ["REMOTE_MODE"].lower()
     if "REMOTE_PTT_CODE" in os.environ:
         cfg["ptt_code"] = int(os.environ["REMOTE_PTT_CODE"])
+    if "REMOTE_ASR_ENGINE" in os.environ:
+        cfg["asr_engine"] = os.environ["REMOTE_ASR_ENGINE"].lower()
     return cfg
 
 
 CFG = load_config()
 PTT_KEY_CODE = int(CFG["ptt_code"])
 REMOTE_MODE = str(CFG["mode"]).lower()
+ASR_ENGINE = str(CFG.get("asr_engine", "auto")).lower()
 
 
 def find_remote_event_device(target_name="小米蓝牙语音遥控器"):
@@ -76,7 +82,7 @@ def find_remote_event_device(target_name="小米蓝牙语音遥控器"):
     return None, None
 
 
-def load_recognizer():
+def load_sensevoice():
     model_path = os.path.join(MODEL_DIR, "model.onnx")
     tokens_path = os.path.join(MODEL_DIR, "tokens.txt")
     if not os.path.exists(model_path):
@@ -89,8 +95,175 @@ def load_recognizer():
         use_itn=True,
         language="auto",
     )
-    print("模型加载完成！", flush=True)
+    print("SenseVoice 模型加载完成！", flush=True)
     return recognizer
+
+
+def load_whisper():
+    encoder = os.path.join(WHISPER_DIR, "small-encoder.int8.onnx")
+    decoder = os.path.join(WHISPER_DIR, "small-decoder.int8.onnx")
+    tokens = os.path.join(WHISPER_DIR, "small-tokens.txt")
+    missing = [p for p in (encoder, decoder, tokens) if not os.path.exists(p)]
+    if missing:
+        raise FileNotFoundError(f"未找到 Whisper 模型文件: {missing}")
+    print("正在加载本地 Whisper Small (int8) 模型...", flush=True)
+    # language="" 在 sherpa-onnx 2.0.4 中启用语言自动检测；
+    # "auto" 会被拒绝（Invalid language），固定 "zh"/"en" 则会胡译另一种语言。
+    recognizer = sherpa_onnx.OfflineRecognizer.from_whisper(
+        encoder=encoder,
+        decoder=decoder,
+        tokens=tokens,
+        language="",
+        num_threads=4,
+        decoding_method="greedy_search",
+    )
+    print("Whisper 模型加载完成！", flush=True)
+    return recognizer
+
+
+def load_recognizers():
+    """按 asr_engine 配置加载引擎：auto=双引擎，sensevoice/whisper=单引擎。"""
+    engine = ASR_ENGINE
+    if engine == "whisper":
+        return None, load_whisper()
+    if engine == "sensevoice":
+        return load_sensevoice(), None
+    # auto：双引擎，加载失败时降级到单引擎并继续运行
+    sensevoice = None
+    whisper = None
+    try:
+        sensevoice = load_sensevoice()
+    except Exception as exc:
+        print(f"⚠️  SenseVoice 加载失败，退化为 Whisper-only: {exc}", flush=True)
+    try:
+        whisper = load_whisper()
+    except Exception as exc:
+        print(f"⚠️  Whisper 加载失败，退化为 SenseVoice-only: {exc}", flush=True)
+    if sensevoice is None and whisper is None:
+        raise RuntimeError("双引擎均加载失败")
+    return sensevoice, whisper
+
+
+def decode_with(recognizer, samples, sr):
+    stream = recognizer.create_stream()
+    stream.accept_waveform(sr, samples)
+    recognizer.decode_stream(stream)
+    return stream.result.text.strip()
+
+
+def _script_stats(text):
+    """返回 (CJK 字符数, ASCII 字母数)，用于双引擎路由判定。"""
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    ascii_letters = sum(1 for ch in text if ch.isascii() and ch.isalpha())
+    return cjk, ascii_letters
+
+
+# 分段参数：按静音切段，单段最长 12s，短于 0.35s 的段视为噪声丢弃。
+# VAD 用相对能量阈值：语音段峰值的 SPEECH_REL_THRESHOLD 倍以下视为静音/底噪，
+# 避免绝对阈值在轻声/远讲时把句中弱音当静音、把一句话误切成多段导致碎片化识别。
+MAX_SEGMENT_SEC = 12.0
+MIN_SEGMENT_SEC = 0.35
+SILENCE_REL_THRESHOLD = 0.18   # 相对语音峰值 RMS 的能量阈值
+SILENCE_FLOOR = 0.004          # 绝对下限，防止全静音录音被当成全是语音
+SILENCE_HANGOVER_SEC = 0.6     # 挂起：短于此时长的间隙不切段
+
+
+def split_by_silence(samples, sr, frame_ms=20):
+    """按静音把长录音切成段，返回 [(start, end), ...] 样本区间。
+    长音频整段一次性解码会丢/串内容（实测中文×3 只剩碎片、英文×3 只剩第一遍），
+    分段后再逐段解码可避免。"""
+    frame = max(1, int(sr * frame_ms / 1000.0))
+    n_frames = len(samples) // frame
+    if n_frames == 0:
+        return []
+    rms = np.sqrt(np.mean(samples[: n_frames * frame].reshape(n_frames, frame) ** 2, axis=1))
+    speech_peak = float(rms.max()) if n_frames else 0.0
+    if speech_peak <= SILENCE_FLOOR:
+        return []
+    threshold = max(speech_peak * SILENCE_REL_THRESHOLD, SILENCE_FLOOR)
+    is_speech = rms > threshold
+    # 挂起：短于挂起时长的间隙不切段，避免把句中停顿误切成多段
+    hangover_frames = max(1, int(SILENCE_HANGOVER_SEC * 1000 / frame_ms))
+    segments, start = [], None
+    silence_run = 0
+    for i, speech in enumerate(is_speech):
+        if speech:
+            if start is None:
+                start = i
+            silence_run = 0
+        elif start is not None:
+            silence_run += 1
+            if silence_run >= hangover_frames:
+                segments.append((start * frame, (i - silence_run + 1) * frame))
+                start, silence_run = None, 0
+    if start is not None:
+        segments.append((start * frame, n_frames * frame))
+    # 超长段硬切（无静音的连续长句），并丢弃过短段
+    out = []
+    for s, e in segments:
+        while (e - s) / sr > MAX_SEGMENT_SEC:
+            out.append((s, s + int(MAX_SEGMENT_SEC * sr)))
+            s += int(MAX_SEGMENT_SEC * sr)
+        out.append((s, e))
+    return [(s, e) for s, e in out if (e - s) / sr >= MIN_SEGMENT_SEC]
+
+
+def _recognize_segment(samples, sr, sensevoice=None, whisper=None):
+    """单段双引擎路由：SenseVoice 先行，中文占绝对多数时直接采用，
+    否则用 Whisper 自动检测复核，复核结果偏英文时采用 Whisper。"""
+    if sensevoice is None:
+        return decode_with(whisper, samples, sr), "whisper"
+    if whisper is None or ASR_ENGINE == "sensevoice":
+        return decode_with(sensevoice, samples, sr), "sensevoice"
+    sv_text = decode_with(sensevoice, samples, sr)
+    if not sv_text:
+        return decode_with(whisper, samples, sr), "whisper"
+    cjk, ascii_letters = _script_stats(sv_text)
+    if cjk > 0 and cjk / (cjk + ascii_letters) >= 0.85:
+        return sv_text, "sensevoice"
+    wh_text = decode_with(whisper, samples, sr)
+    if not wh_text:
+        return sv_text, "sensevoice"
+    wh_cjk, wh_ascii = _script_stats(wh_text)
+    # Whisper 结果以英文为主且 SenseVoice 结果不是纯中文 → Whisper 更可靠（英文/专名更准）
+    if wh_ascii > 0 and wh_cjk / (wh_cjk + wh_ascii) < 0.6:
+        return wh_text, "whisper"
+    return sv_text, "sensevoice"
+
+
+def recognize(samples, sr, sensevoice=None, whisper=None):
+    """按静音分段、逐段路由解码，拼接结果。短音频（≤12s）与旧行为一致。"""
+    segments = split_by_silence(samples, sr)
+    if len(segments) <= 1:
+        if not segments:
+            return "", "sensevoice" if sensevoice is not None else "whisper"
+        s, e = segments[0]
+        return _recognize_segment(samples[s:e], sr, sensevoice=sensevoice, whisper=whisper)
+    parts, engines = [], []
+    for s, e in segments:
+        text, engine = _recognize_segment(samples[s:e], sr, sensevoice=sensevoice, whisper=whisper)
+        if text:
+            parts.append(text)
+            engines.append(engine)
+    return " ".join(parts), (engines[-1] if engines else "sensevoice")
+
+
+_REC_PROC = None
+
+
+def _cleanup_rec_proc():
+    """worker 退出时兜底清理录音进程，避免 arecord 孤儿进程常驻占用麦克风。"""
+    global _REC_PROC
+    if _REC_PROC is not None and _REC_PROC.poll() is None:
+        try:
+            _REC_PROC.terminate()
+            _REC_PROC.wait(timeout=2)
+        except Exception:
+            try:
+                _REC_PROC.kill()
+            except Exception:
+                pass
+    _REC_PROC = None
 
 
 def read_wav_float32(wav_path):
@@ -133,7 +306,12 @@ def apply_hotwords(text):
 def paste_text(text):
     if not text:
         return
-    subprocess.run(["wl-copy", "--", text], check=True)
+    try:
+        subprocess.run(["wl-copy", "--", text], check=True, timeout=5)
+    except Exception as exc:
+        # 剪贴板异常不拖垮 worker，直接提示而不粘贴
+        print(f"⚠️  剪贴板写入失败，未粘贴 ({exc})", flush=True)
+        return
     # 短暂等待剪贴板就绪，然后用 ydotool 模拟 Ctrl+V (29=LEFTCTRL, 47=V)
     time.sleep(0.05)
     subprocess.run(["ydotool", "key", "29:1", "47:1", "47:0", "29:0"], check=False)
@@ -161,7 +339,7 @@ def main():
         print(f"未找到输入设备 ({target_dev})，请确认蓝牙已连接。", file=sys.stderr)
         sys.exit(1)
 
-    recognizer = load_recognizer()
+    sensevoice_rec, whisper_rec = load_recognizers()
     print(f"已绑定设备: {dev_name} ({dev_path})", flush=True)
     print(f"请按一下遥控器语音键 (code={PTT_KEY_CODE}) 开始录音，再按一下结束并自动上屏。按 Ctrl+C 退出。\n", flush=True)
 
@@ -169,7 +347,9 @@ def main():
     ui = evdev.UInput.from_device(dev, name="小米遥控器-过滤F5")
     dev.grab()
 
+    global _REC_PROC
     rec_proc = None
+    atexit.register(_cleanup_rec_proc)
     mouse_mode = False
     alt_tab_active = False
     menu_press_time = 0.0
@@ -310,30 +490,47 @@ def main():
                     if should_start:
                         tip = "松开结束" if REMOTE_MODE == "ptt" else "再按一次结束"
                         print(f"🎙️  正在录音...（{tip}）", flush=True)
-                        rec_proc = subprocess.Popen(
+                        rec_proc = _REC_PROC = subprocess.Popen(
                             ["arecord", "-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", WAV_PATH],
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
                         )
                     elif should_stop:
                         rec_proc.send_signal(signal.SIGINT)
-                        rec_proc.wait(timeout=3)
-                        rec_proc = None
+                        try:
+                            rec_proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            rec_proc.send_signal(signal.SIGTERM)
+                            try:
+                                rec_proc.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                rec_proc.kill()
+                                rec_proc.wait()
+                        rec_proc = _REC_PROC = None
 
-                        if not os.path.exists(WAV_PATH) or os.path.getsize(WAV_PATH) < 1600:
-                            print("⚠️  录音过短，已忽略", flush=True)
-                            continue
+                        # arecord 退出后等文件写稳，避免读到截断的 wav
+                        for _ in range(10):
+                            if os.path.exists(WAV_PATH) and os.path.getsize(WAV_PATH) >= 1600:
+                                break
+                            time.sleep(0.05)
 
                         t0 = time.time()
-                        samples, sr = read_wav_float32(WAV_PATH)
-                        stream = recognizer.create_stream()
-                        stream.accept_waveform(sr, samples)
-                        recognizer.decode_stream(stream)
-                        text = apply_hotwords(stream.result.text.strip())
+                        try:
+                            samples, sr = read_wav_float32(WAV_PATH)
+                        except (wave.Error, EOFError, OSError) as exc:
+                            print(f"⚠️  录音文件损坏，已忽略 ({exc})", flush=True)
+                            continue
+                        if len(samples) / sr < MIN_SEGMENT_SEC:
+                            print("⚠️  录音过短，已忽略", flush=True)
+                            continue
+                        raw_text, engine_used = recognize(
+                            samples, sr, sensevoice=sensevoice_rec, whisper=whisper_rec
+                        )
+                        text = apply_hotwords(raw_text)
                         dt = time.time() - t0
 
                         if text:
-                            print(f"✅ [{dt:.2f}s] {text}", flush=True)
+                            print(f"✅ [{dt:.2f}s][{engine_used}] {text}", flush=True)
                             paste_text(text)
                         else:
                             print("⚠️  未识别到有效语音", flush=True)

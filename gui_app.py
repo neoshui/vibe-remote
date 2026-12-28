@@ -14,6 +14,7 @@ import struct
 import subprocess
 import threading
 import time
+import sys
 
 import gi
 
@@ -21,11 +22,20 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
-CONDA_PYTHON = os.path.expanduser("~/miniconda3/bin/python3")
-WORKER_SCRIPT = os.path.expanduser("~/下载/hermesProject/remote-vibe-coding/voice_remote.py")
-TRAY_SCRIPT = os.path.expanduser("~/下载/hermesProject/remote-vibe-coding/tray_helper.py")
-CONFIG_PATH = os.path.expanduser("~/下载/hermesProject/remote-vibe-coding/config.json")
-ICON_PATH = os.path.expanduser("~/下载/hermesProject/remote-vibe-coding/remote-icon.svg")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+WORKER_SCRIPT = os.path.join(BASE_DIR, "voice_remote.py")
+TRAY_SCRIPT = os.path.join(BASE_DIR, "tray_helper.py")
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+ICON_PATH = os.path.join(BASE_DIR, "remote-icon.svg")
+
+
+def _find_python():
+    """优先 conda（带 sherpa_onnx/evdev 依赖），否则回退当前解释器。"""
+    conda = os.path.expanduser("~/miniconda3/bin/python3")
+    return conda if os.path.exists(conda) else sys.executable
+
+
+CONDA_PYTHON = _find_python()
 
 DEFAULT_CONFIG = {
     "device_name": "小米蓝牙语音遥控器",
@@ -76,6 +86,10 @@ class RemoteControlWindow(Adw.ApplicationWindow):
         self.set_default_size(780, 620)
 
         self.proc = None
+        self._done_timer_id = None
+        self._rec_fallback_id = None
+        self._tray_state = "stopped"
+        self.write_tray_status("stopped")
         self.config = self.load_config()
         self.devices = list_input_devices()
         self.code_rows = {}
@@ -205,6 +219,49 @@ class RemoteControlWindow(Adw.ApplicationWindow):
         )
         signal.signal(signal.SIGUSR1, lambda *_: GLib.idle_add(self.present))
         signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(self.force_quit))
+        signal.signal(signal.SIGUSR2, lambda *_: GLib.idle_add(self.on_toggle_from_tray))
+
+    def write_tray_status(self, state):
+        """把监听状态写入 tray_status.json，供托盘菜单轮询同步"""
+        self._tray_state = state
+        try:
+            status_path = os.path.join(os.path.dirname(CONFIG_PATH), "tray_status.json")
+            with open(status_path, "w", encoding="utf-8") as f:
+                json.dump({"state": state, "pid": os.getpid()}, f)
+        except Exception:
+            pass
+
+    def _cancel_done_timer(self):
+        if self._done_timer_id is not None:
+            GLib.source_remove(self._done_timer_id)
+            self._done_timer_id = None
+
+    def _on_done_fallback(self):
+        self._done_timer_id = None
+        # 仅在 worker 仍在运行时回落到待机；已停止时保持 stopped
+        if self.proc is not None:
+            self.write_tray_status("running")
+        return False
+
+    def _cancel_rec_fallback(self):
+        if self._rec_fallback_id is not None:
+            GLib.source_remove(self._rec_fallback_id)
+            self._rec_fallback_id = None
+
+    def _on_recording_fallback(self):
+        """录音状态兜底：worker 若在录音结束路径上没有输出（识别异常等），
+        60 秒后仍停留在 recording 则强制回落 running，避免红点常驻。"""
+        self._rec_fallback_id = None
+        if self.proc is not None and self._tray_state == "recording":
+            self.write_tray_status("running")
+        return False
+
+    def on_toggle_from_tray(self):
+        """托盘右键菜单触发的监听启停切换（在 GLib 主循环中执行）"""
+        if self.proc is None:
+            self.start_worker()
+        else:
+            self.stop_worker()
 
     def load_config(self):
         cfg = DEFAULT_CONFIG.copy()
@@ -294,26 +351,56 @@ class RemoteControlWindow(Adw.ApplicationWindow):
         else:
             self.stop_worker()
 
+    def refresh_toggle_ui(self, running):
+        """统一刷新主窗口启停按钮与状态行（唯一入口，避免多处改按钮导致脱节）"""
+        if running:
+            self.toggle_btn.set_label("停止监听")
+            self.toggle_btn.remove_css_class("suggested-action")
+            self.toggle_btn.add_css_class("destructive-action")
+            self.status_row.set_subtitle("🟡 正在加载本地双引擎模型（SenseVoice + Whisper）...")
+        else:
+            self.toggle_btn.set_label("启动监听")
+            self.toggle_btn.remove_css_class("destructive-action")
+            self.toggle_btn.add_css_class("suggested-action")
+            self.status_row.set_subtitle("⚪ 已停止")
+
     def on_restart_clicked(self, _btn):
-        self.stop_worker()
+        # 直接重启 worker，不走 stop/start 的按钮状态切换，避免中间态闪烁/误同步
+        was_running = self.proc is not None
+        if self.proc is not None:
+            self.stop_worker()
         self.start_worker()
+        if not was_running and self.proc is None:
+            self.refresh_toggle_ui(False)
 
     def start_worker(self):
+        if self.proc is not None:
+            return
         env = os.environ.copy()
         env["REMOTE_MODE"] = self.config.get("mode", "toggle")
-        self.proc = subprocess.Popen(
-            [CONDA_PYTHON, "-u", WORKER_SCRIPT],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=env,
-        )
-        self.status_row.set_subtitle("🟡 正在加载本地 SenseVoice-Small 模型...")
-        self.toggle_btn.set_label("停止监听")
-        self.toggle_btn.remove_css_class("suggested-action")
-        self.toggle_btn.add_css_class("destructive-action")
-
+        try:
+            self.proc = subprocess.Popen(
+                [CONDA_PYTHON, "-u", WORKER_SCRIPT],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+        except Exception as exc:
+            # worker 无法启动时（如 Python 缺失）回落主解释器，避免状态卡死
+            self.proc = subprocess.Popen(
+                [sys.executable, "-u", WORKER_SCRIPT],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+        self._cancel_done_timer()
+        self._cancel_rec_fallback()
+        self.refresh_toggle_ui(True)
+        self.write_tray_status("starting")
         threading.Thread(target=self.read_output, args=(self.proc,), daemon=True).start()
 
     def stop_worker(self):
@@ -324,10 +411,10 @@ class RemoteControlWindow(Adw.ApplicationWindow):
             except Exception:
                 self.proc.kill()
             self.proc = None
-        self.status_row.set_subtitle("⚪ 已停止")
-        self.toggle_btn.set_label("启动监听")
-        self.toggle_btn.remove_css_class("destructive-action")
-        self.toggle_btn.add_css_class("suggested-action")
+        self._cancel_done_timer()
+        self._cancel_rec_fallback()
+        self.write_tray_status("stopped")
+        self.refresh_toggle_ui(False)
 
     def read_output(self, proc):
         for line in proc.stdout:
@@ -340,23 +427,44 @@ class RemoteControlWindow(Adw.ApplicationWindow):
     def on_worker_exit(self, proc):
         if self.proc is proc:
             self.proc = None
-            self.status_row.set_subtitle("⚪ 已退出")
-            self.toggle_btn.set_label("启动监听")
-            self.toggle_btn.remove_css_class("destructive-action")
-            self.toggle_btn.add_css_class("suggested-action")
+            self._cancel_done_timer()
+            self._cancel_rec_fallback()
+            self.write_tray_status("stopped")
+            self.refresh_toggle_ui(False)
+            self.status_row.set_subtitle("⚪ 已退出（worker 异常退出，请检查设备/模型）")
 
     def handle_worker_line(self, line):
         if "模型加载完成" in line or "已绑定设备" in line:
+            self.write_tray_status("running")
             self.status_row.set_subtitle("🟢 待机中 — 遥控器已就绪")
         elif "正在录音" in line:
+            self._cancel_done_timer()
+            self._cancel_rec_fallback()
+            self.write_tray_status("recording")
+            self._rec_fallback_id = GLib.timeout_add(60000, self._on_recording_fallback)
             self.status_row.set_subtitle("🔴 正在录音... 说话中")
         elif line.startswith("✅"):
             self.status_row.set_subtitle("🟢 待机中 — 已自动粘贴上屏")
-            m = re.match(r"^✅\s+\[[^\]]+\]\s+(.*)$", line)
+            self.write_tray_status("done")
+            self._cancel_done_timer()
+            self._cancel_rec_fallback()
+            self._done_timer_id = GLib.timeout_add(2500, self._on_done_fallback)
+            m = re.match(r"^✅\s+\[[^\]]+\](?:\[[^\]]+\])?\s+(.*)$", line)
             text = m.group(1) if m else line
             self.add_history_row(text)
         elif line.startswith("⚠️"):
             self.status_row.set_subtitle(f"🟡 {line}")
+            # 录音过短/未识别到语音等表示本轮录音已结束，红点回落待机
+            if self._tray_state in ("recording", "done"):
+                self._cancel_done_timer()
+                self._cancel_rec_fallback()
+                if self.proc is not None:
+                    self.write_tray_status("running")
+        elif self._tray_state == "recording" and not line.startswith(("🔄", "🧹", "🔀", "🔔")):
+            # 录音态下收到与录音无关的其他输出，保守回落，避免红点常驻
+            self._cancel_rec_fallback()
+            if self.proc is not None:
+                self.write_tray_status("running")
 
     def add_history_row(self, text):
         if self.empty_row is not None:
